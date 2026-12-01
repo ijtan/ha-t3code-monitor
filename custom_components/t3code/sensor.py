@@ -18,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import T3CodeCoordinator
-from .const import DOMAIN, SESSION_STATUSES
+from .const import DOMAIN
 from .usage_coordinator import T3UsageCoordinator
 from .usage_data import UsageLimitWindow, UsagePeriod
 
@@ -31,20 +31,20 @@ class T3CodeSensorDescription(SensorEntityDescription):
 
 
 DESCRIPTIONS = [
-    *[
-        T3CodeSensorDescription(
-            key=f"session_{status}",
-            name=f"Sessions {status}",
-            icon="mdi:robot",
-            metric=f"session_{status}",
-        )
-        for status in SESSION_STATUSES
-    ],
     T3CodeSensorDescription(
-        key="session_missing",
-        name="Threads without session",
-        icon="mdi:robot-off",
-        metric="session_missing",
+        key="threads", name="Visible threads", icon="mdi:forum", metric="threads"
+    ),
+    T3CodeSensorDescription(
+        key="running",
+        name="Running threads",
+        icon="mdi:progress-clock",
+        metric="running",
+    ),
+    T3CodeSensorDescription(
+        key="waiting",
+        name="Waiting threads",
+        icon="mdi:timer-pause",
+        metric="waiting",
     ),
     T3CodeSensorDescription(
         key="pending_approvals",
@@ -59,13 +59,34 @@ DESCRIPTIONS = [
         metric="pending_input",
     ),
     T3CodeSensorDescription(
-        key="running_turns",
-        name="Running turns",
-        icon="mdi:progress-clock",
-        metric="running_turns",
+        key="failed",
+        name="Failed threads",
+        icon="mdi:alert-circle",
+        metric="failed",
     ),
     T3CodeSensorDescription(
-        key="threads", name="Visible threads", icon="mdi:forum", metric="threads"
+        key="settled",
+        name="Settled threads",
+        icon="mdi:check-all",
+        metric="settled",
+    ),
+    T3CodeSensorDescription(
+        key="subagent_threads",
+        name="Subagent threads",
+        icon="mdi:source-branch",
+        metric="subagent_threads",
+    ),
+    T3CodeSensorDescription(
+        key="subagents_running",
+        name="Running subagents",
+        icon="mdi:robot",
+        metric="subagents_running",
+    ),
+    T3CodeSensorDescription(
+        key="archived_threads",
+        name="Archived threads",
+        icon="mdi:archive",
+        metric="archived_threads",
     ),
 ]
 

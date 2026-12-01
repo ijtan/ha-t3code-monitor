@@ -29,7 +29,7 @@ from .const import (
     CONNECTION_TYPE_CONNECT_PAIRING,
     DOMAIN,
 )
-from .errors import T3ClientError
+from .errors import T3ClientError, T3ScopeError
 from .models import StoredEnvironment
 from .t3_client import T3Client
 from .t3_connect import (
@@ -56,6 +56,13 @@ def _safe_origin(base_url: str) -> str:
     return f"{parsed.scheme}://{host}:{port}" if port else f"{parsed.scheme}://{host}"
 
 
+def _credential_error(err: T3ClientError) -> str:
+    """Pick the form error for a refused pairing credential or bearer token."""
+    if isinstance(err, T3ScopeError):
+        return "bearer_token_scope"
+    return "invalid_pairing_credential"
+
+
 def _environment_selection_schema(choices: dict[str, str]) -> vol.Schema:
     """Build a multi-select schema for the linked Connect environments."""
     return vol.Schema(
@@ -76,7 +83,7 @@ def _environment_selection_schema(choices: dict[str, str]) -> vol.Schema:
 
 
 def _pairing_credential_schema() -> vol.Schema:
-    """Build a password field for the selected environment's one-time credential."""
+    """Build a password field for a pairing credential or bearer token."""
     return vol.Schema(
         {
             vol.Required(CONF_TOKEN): selector.TextSelector(
@@ -99,7 +106,7 @@ async def _pair_environment(
     record: EnvironmentRecord,
     pairing_credential: str,
 ) -> StoredEnvironment:
-    """Exchange one environment pairing credential and validate read access."""
+    """Accept one environment's credential or token and validate read access."""
     base_url = record["endpoint"]["httpBaseUrl"].rstrip("/")
     try:
         parsed = urlsplit(base_url)
@@ -115,10 +122,7 @@ async def _pair_environment(
         secure_endpoint = False
     if not secure_endpoint:
         raise T3ClientError("T3 Connect returned an invalid environment API URL")
-    token = await T3Client.exchange_pairing_credential(
-        session, base_url, pairing_credential
-    )
-    await T3Client(session, base_url, token).shell_snapshot()
+    token = await T3Client.access_token_for(session, base_url, pairing_credential)
     return {
         CONF_ENVIRONMENT_ID: record["environmentId"],
         "name": record["label"],
@@ -160,7 +164,7 @@ class T3CodeConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        """Allow a new short-lived pairing credential to renew the session."""
+        """Allow a new pairing credential or bearer token to renew the session."""
         return T3CodeOptionsFlow()
 
     async def async_step_user(
@@ -201,13 +205,11 @@ class T3CodeConfigFlow(ConfigFlow, domain=DOMAIN):
                     await self.async_set_unique_id(environment_id)
                     self._abort_if_unique_id_configured()
                     try:
-                        access_token = await T3Client.exchange_pairing_credential(
+                        access_token = await T3Client.access_token_for(
                             session, base_url, user_input[CONF_TOKEN]
                         )
-                        client = T3Client(session, base_url, access_token)
-                        await client.shell_snapshot()
                     except T3ClientError as err:
-                        errors["base"] = "invalid_pairing_credential"
+                        errors["base"] = _credential_error(err)
                         diagnostic = str(err)
                         _LOGGER.warning(
                             "Pairing failed for T3 environment at %s: %s",
@@ -375,7 +377,7 @@ class T3CodeConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_show_form(
                     step_id="connect_pairing",
                     data_schema=_pairing_credential_schema(),
-                    errors={"base": "invalid_pairing_credential"},
+                    errors={"base": _credential_error(err)},
                     description_placeholders=_pairing_description_placeholders(record),
                 )
             self._pairing_task = None
@@ -441,7 +443,7 @@ class T3CodeOptionsFlow(OptionsFlow):
                     "renewal_failed"
                     if connection_type
                     in {CONNECTION_TYPE_CONNECT, CONNECTION_TYPE_CONNECT_MULTI}
-                    else "invalid_pairing_credential"
+                    else _credential_error(err)
                 )
                 diagnostic = str(err)
                 connection_type = self.config_entry.data.get(CONF_CONNECTION_TYPE)
@@ -490,7 +492,7 @@ class T3CodeOptionsFlow(OptionsFlow):
         )
 
     def _connect_pairing_schema(self) -> vol.Schema:
-        """Ask which environment to renew and collect its one-time credential."""
+        """Ask which environment to renew and collect its new credential."""
         environments = cast(
             list[StoredEnvironment],
             self.config_entry.options.get(
@@ -519,7 +521,7 @@ class T3CodeOptionsFlow(OptionsFlow):
     async def _async_renew_connect_pairing(
         self, session: ClientSession, user_input: dict[str, Any]
     ) -> dict[str, list[StoredEnvironment]]:
-        """Renew one environment using its newly created pairing credential."""
+        """Renew one environment with a new pairing credential or bearer token."""
         environments = cast(
             list[StoredEnvironment],
             self.config_entry.options.get(
@@ -537,10 +539,9 @@ class T3CodeOptionsFlow(OptionsFlow):
         )
         if environment is None:
             raise T3ClientError("Select a configured T3 Code environment")
-        access_token = await T3Client.exchange_pairing_credential(
+        access_token = await T3Client.access_token_for(
             session, environment["base_url"], user_input[CONF_TOKEN]
         )
-        await T3Client(session, environment["base_url"], access_token).shell_snapshot()
         renewed = [
             {**item, CONF_TOKEN: access_token}
             if item[CONF_ENVIRONMENT_ID] == environment_id
@@ -619,9 +620,8 @@ class T3CodeOptionsFlow(OptionsFlow):
     async def _async_renew_direct(
         session: ClientSession, base_url: str, pairing_credential: str
     ) -> dict[str, str]:
-        """Exchange a newly issued direct-pairing credential."""
-        access_token = await T3Client.exchange_pairing_credential(
+        """Accept a new pairing credential or a ready bearer token."""
+        access_token = await T3Client.access_token_for(
             session, base_url, pairing_credential
         )
-        await T3Client(session, base_url, access_token).shell_snapshot()
         return {CONF_TOKEN: access_token}

@@ -2,7 +2,7 @@
   "config": {
     "progress": {
       "wait_for_authorization": "Waiting for T3 Connect approval",
-      "pair_environment": "Validating T3 Code pairing credential"
+      "pair_environment": "Validating T3 Code credential"
     },
     "step": {
       "user": {
@@ -15,11 +15,11 @@
       },
       "direct": {
         "title": "Connect directly to T3 Code",
-        "description": "Enter the environment API base URL, not the T3 web app URL or a /pair page, and a one-time pairing credential. {diagnostic}",
+        "description": "Enter the environment API base URL, not the T3 web app URL or a /pair page, and either a one-time pairing credential (exchanged for a 30-day read-only session) or a read-only bearer token issued on the T3 host with `t3 auth session issue --scope orchestration:read --ttl 365d` (valid for as long as issued). Bearer tokens that can do more than read are refused. {diagnostic}",
         "data": {
           "name": "Name",
           "base_url": "Environment base URL",
-          "token": "One-time pairing credential"
+          "token": "One-time pairing credential or bearer token"
         }
       },
       "connect": {
@@ -34,8 +34,8 @@
       },
       "connect_pairing": {
         "title": "Pair T3 Code environment",
-        "description": "Create a one-time pairing credential on {environment_name}, then enter it below. The discovered environment URL is {environment_url}.",
-        "data": {"token": "One-time pairing credential"}
+        "description": "Create a one-time pairing credential or a read-only bearer token on {environment_name}, then enter it below. The discovered environment URL is {environment_url}.",
+        "data": {"token": "One-time pairing credential or bearer token"}
       }
     },
     "error": {
@@ -43,7 +43,8 @@
       "cannot_connect": "Could not connect to the T3 Code environment. Check the URL and network access.",
       "no_environments": "No T3 Code environments are linked to this T3 Connect account.",
       "select_environment": "Select at least one environment.",
-        "invalid_pairing_credential": "The pairing credential was rejected, expired, or could not be exchanged for orchestration:read. Create a new pairing credential and try again."
+      "invalid_pairing_credential": "The pairing credential or bearer token was rejected, expired, or could not read this environment. Create a new one and try again.",
+      "bearer_token_scope": "The bearer token must grant orchestration:read and nothing beyond read access (diagnostics:read is also allowed). Issue a new one and try again."
     },
     "abort": {
       "already_configured": "This T3 Code environment is already configured.",
@@ -55,15 +56,16 @@
     "step": {
       "init": {
         "title": "Renew T3 Code Monitor connection",
-        "description": "Direct connections: enter a fresh one-time pairing credential. T3 Connect connections: submit to renew using the saved account authorization. {diagnostic}",
+        "description": "Direct connections: enter a fresh one-time pairing credential (exchanged for a 30-day read-only session) or a read-only bearer token from `t3 auth session issue --scope orchestration:read --ttl 365d` (valid for as long as issued). T3 Connect connections: submit to renew using the saved account authorization. {diagnostic}",
         "data": {
           "environment_id": "Environment",
-          "token": "One-time pairing credential"
+          "token": "One-time pairing credential or bearer token"
         }
       }
     },
     "error": {
-      "invalid_pairing_credential": "The pairing credential was rejected, expired, or could not be exchanged for orchestration:read. Create a new pairing credential and try again.",
+      "invalid_pairing_credential": "The pairing credential or bearer token was rejected, expired, or could not read this environment. Create a new one and try again.",
+      "bearer_token_scope": "The bearer token must grant orchestration:read and nothing beyond read access (diagnostics:read is also allowed). Issue a new one and try again.",
       "renewal_failed": "Could not renew the T3 Connect session. Check the Home Assistant logs for a safe diagnostic."
     }
   }

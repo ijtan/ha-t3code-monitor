@@ -1,86 +1,125 @@
-"""Tests for the T3 shell aggregate projection."""
+"""Tests for the T3 orchestration v2 shell aggregate projection."""
+
+from v2_fixtures import request, running, subagent, v2_thread
 
 from custom_components.t3code.metrics import (
     combine_shell_metrics,
+    pending_request_type,
+    run_activity,
     shell_metrics,
+    terminal_run,
     thread_events,
 )
 
 
-def test_shell_metrics_counts_statuses_and_attention_flags() -> None:
+def test_shell_metrics_counts_v2_activity_attention_and_subagents() -> None:
     threads = {
-        "t1": {
-            "session": {"status": "running"},
-            "hasPendingApprovals": True,
-            "hasPendingUserInput": False,
-            "latestTurn": {"state": "running"},
-        },
-        "t2": {
-            "session": {"status": "ready"},
-            "hasPendingApprovals": False,
-            "hasPendingUserInput": True,
-            "latestTurn": {"state": "completed"},
-        },
-        "t3": {"session": None, "hasPendingApprovals": True},
+        "t1": running("t1"),
+        "t2": v2_thread(
+            "t2",
+            status="waiting",
+            activityRunStatus="waiting",
+            pendingRuntimeRequest=request("command"),
+        ),
+        "t3": v2_thread("t3", pendingRuntimeRequest=request("user_input")),
+        "t4": v2_thread("t4", status="failed", lastError="boom"),
+        "t5": v2_thread("t5", status="idle", settledAt="2026-10-30T12:00:00Z"),
+        "t6": v2_thread("t6", status="queued", activityRunStatus=None),
+        "s1": subagent(
+            "s1",
+            status="running",
+            activityRunStatus="running",
+            pendingRuntimeRequest=request("file-change"),
+        ),
+        "s2": subagent("s2"),
+        "gone": v2_thread("gone", deletedAt="2026-10-30T12:00:00Z"),
     }
+    archived = {"a1": v2_thread("a1", archivedAt="2026-10-29T00:00:00Z")}
 
-    assert shell_metrics(threads) == {
-        "session_starting": 0,
-        "session_running": 1,
-        "session_ready": 1,
-        "session_idle": 0,
-        "session_interrupted": 0,
-        "session_stopped": 0,
-        "session_error": 0,
-        "session_missing": 1,
+    assert shell_metrics(threads, archived) == {
+        "threads": 6,
+        "running": 2,
+        "waiting": 1,
         "pending_approvals": 2,
         "pending_input": 1,
-        "running_turns": 1,
-        "threads": 3,
+        "failed": 1,
+        "settled": 1,
+        "subagent_threads": 2,
+        "subagents_running": 1,
+        "archived_threads": 1,
     }
 
 
-def test_thread_events_detect_session_and_attention_transitions() -> None:
-    previous = {
-        "session": None,
-        "hasPendingApprovals": False,
-        "hasPendingUserInput": False,
-    }
-    updated = {
-        "session": {"status": "starting"},
-        "hasPendingApprovals": True,
-        "hasPendingUserInput": True,
-    }
+def test_run_activity_falls_back_to_status_when_activity_is_absent() -> None:
+    thread = v2_thread(status="starting")
+    del thread["activityRunStatus"]
 
-    assert thread_events(previous, updated) == (
-        "session_created",
-        "approval_required",
+    assert run_activity(thread) == "starting"
+    assert run_activity(v2_thread(status="completed")) is None
+
+
+def test_pending_request_kinds_match_t3_web_client() -> None:
+    for kind in (
+        "command",
+        "file-read",
+        "file-change",
+        "mcp-elicitation",
+        "permission",
+    ):
+        assert pending_request_type(v2_thread(pendingRuntimeRequest=request(kind))) == (
+            "approval"
+        )
+    assert (
+        pending_request_type(v2_thread(pendingRuntimeRequest=request("auth_refresh")))
+        is None
+    )
+    assert (
+        pending_request_type(v2_thread(pendingRuntimeRequest=request("user_input")))
+        == "user_input"
+    )
+    non_blocking = request("user_input", blocking=False)
+    assert pending_request_type(running(pendingRuntimeRequest=non_blocking)) is None
+    assert pending_request_type(v2_thread(pendingRuntimeRequest=non_blocking)) == (
+        "user_input"
+    )
+
+
+def test_terminal_run_requires_finished_status_and_run_id() -> None:
+    assert terminal_run(v2_thread()) == ("run:thread:t1:ordinal:1", "completed")
+    assert terminal_run(running()) is None
+    assert terminal_run(v2_thread(status="idle")) is None
+    assert terminal_run(v2_thread(latestRunId=None)) is None
+
+
+def test_thread_events_detect_requests_and_finished_runs_once() -> None:
+    approval = running(pendingRuntimeRequest=request("command"))
+    assert thread_events(None, None, approval) == ("approval_required",)
+    assert thread_events(("r1", "approval"), None, approval) == ()
+
+    finished = v2_thread()
+    assert thread_events(None, None, finished) == ("run_finished",)
+    assert thread_events(None, "run:thread:t1:ordinal:1", finished) == ()
+
+    failed = v2_thread(status="failed", lastError="boom")
+    assert thread_events(None, None, failed) == ("run_failed",)
+
+
+def test_thread_events_record_history_of_unknown_threads_silently() -> None:
+    assert thread_events(None, None, v2_thread(), known_thread=False) == ()
+    new_request = v2_thread(pendingRuntimeRequest=request("user_input"))
+    assert thread_events(None, None, new_request, known_thread=False) == (
         "user_input_required",
     )
 
 
-def test_thread_events_ignore_unchanged_pending_flags() -> None:
-    thread = {
-        "session": {"status": "running"},
-        "hasPendingApprovals": True,
-        "hasPendingUserInput": False,
-    }
-
-    assert thread_events(thread, thread) == ()
-
-
-def test_new_request_emits_even_when_aggregate_may_fall() -> None:
-    new_thread = {"session": None, "hasPendingApprovals": True}
-
-    assert thread_events(None, new_thread) == ("approval_required",)
-
-
 def test_combine_metrics_sums_counts_across_environments() -> None:
-    first = shell_metrics({"one": {"session": {"status": "running"}}})
-    second = shell_metrics({"two": {"hasPendingApprovals": True}})
+    first = shell_metrics({"one": running("one")})
+    second = shell_metrics(
+        {"two": v2_thread("two", pendingRuntimeRequest=request("command"))}
+    )
 
     combined = combine_shell_metrics([first, second])
 
-    assert combined["session_running"] == 1
+    assert combined["running"] == 1
     assert combined["pending_approvals"] == 1
     assert combined["threads"] == 2

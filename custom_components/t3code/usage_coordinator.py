@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import DOMAIN
-from .errors import T3ClientError
+from .errors import T3ClientError, T3PermissionError
 from .t3_client import T3Client
 from .usage_data import (
     UsageCoordinatorData,
@@ -54,6 +54,7 @@ class T3UsageCoordinator(DataUpdateCoordinator[UsageCoordinatorData]):
         self._clients = clients
         self._summaries: dict[str, dict[str, Any]] = {}
         self._summary_errors: set[str] = set()
+        self._permission_logged: set[str] = set()
         self._provider_windows: dict[str, dict[str, UsageLimitWindow]] = {}
         self._source_windows: dict[str, dict[str, UsageLimitWindow]] = {}
         self._provider_unavailable: dict[str, int] = {}
@@ -186,6 +187,18 @@ class T3UsageCoordinator(DataUpdateCoordinator[UsageCoordinatorData]):
                 if isinstance(result, asyncio.CancelledError):
                     raise result
                 self._summary_errors.add(environment_id)
+                if isinstance(result, T3PermissionError):
+                    # Newer T3 servers gate usage behind diagnostics:read, which a
+                    # paired session never has; only a bearer token can carry it.
+                    if environment_id not in self._permission_logged:
+                        self._permission_logged.add(environment_id)
+                        _LOGGER.info(
+                            "T3 Code usage summary unavailable for environment %s (%s): %s",
+                            _environment_name,
+                            environment_id,
+                            result,
+                        )
+                    continue
                 _LOGGER.warning(
                     "T3 Code usage summary unavailable for environment %s (%s): %s",
                     _environment_name,
