@@ -12,12 +12,13 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from aiohttp import ClientError, ClientSession, WSMsgType
 
 from .const import (
+    ORCHESTRATION_PROTOCOL_HEADER,
     ORCHESTRATION_PROTOCOL_VERSION,
     RPC_SERVER_GET_USAGE_SUMMARY,
     RPC_SUBSCRIBE_SERVER_CONFIG,
     RPC_SUBSCRIBE_SHELL,
 )
-from .errors import T3ClientError, request_failure
+from .errors import T3ClientError, T3PermissionError, request_failure
 
 _LOGGER = logging.getLogger(__name__)
 RPC_TIMEOUT = 120
@@ -79,7 +80,23 @@ def _request_id_matches(value: Any, request_id: str) -> bool:
     return str(value) == request_id
 
 
-def _rpc_exit_value(frame: dict[str, Any], request_id: str) -> Any:
+def _authorization_failure(exit_value: dict[str, Any]) -> str | None:
+    """Return the missing permission when an Effect RPC failed authorization."""
+    cause = exit_value.get("cause")
+    for failure in cause if isinstance(cause, list) else [cause]:
+        error = failure.get("error") if isinstance(failure, dict) else None
+        if (
+            isinstance(error, dict)
+            and error.get("_tag") == "EnvironmentAuthorizationError"
+        ):
+            permission = error.get("requiredPermission")
+            return permission if isinstance(permission, str) else ""
+    return None
+
+
+def _rpc_exit_value(
+    frame: dict[str, Any], request_id: str, method: str = "the request"
+) -> Any:
     """Extract a successful unary result or raise a safe RPC error."""
     if frame.get("_tag") != "Exit" or not _request_id_matches(
         frame.get("requestId"), request_id
@@ -89,6 +106,9 @@ def _rpc_exit_value(frame: dict[str, Any], request_id: str) -> Any:
     if not isinstance(exit_value, dict):
         raise T3ClientError("T3 Code returned an invalid RPC response")
     if exit_value.get("_tag") != "Success":
+        permission = _authorization_failure(exit_value)
+        if permission is not None:
+            raise T3PermissionError(method, permission or None)
         raise T3ClientError("T3 Code rejected a read-only usage request")
     return exit_value.get("value")
 
@@ -180,15 +200,21 @@ class T3Client:
         return environment_id
 
     async def shell_snapshot(self) -> dict[str, Any]:
-        """Fetch a baseline snapshot over authenticated HTTP."""
+        """Fetch a baseline v2 shell snapshot over authenticated HTTP."""
         try:
             url = f"{self._base_url}/api/orchestration/shell"
-            async with self._session.get(
-                url, headers=self._auth_headers("GET", url)
-            ) as response:
+            headers = self._auth_headers("GET", url)
+            headers[ORCHESTRATION_PROTOCOL_HEADER] = str(ORCHESTRATION_PROTOCOL_VERSION)
+            async with self._session.get(url, headers=headers) as response:
                 if response.status in (401, 403):
                     raise T3ClientError(
                         "T3 Code rejected the environment token or read scope"
+                    )
+                if response.status in (400, 426):
+                    raise T3ClientError(
+                        "T3 Code rejected orchestration protocol "
+                        f"{ORCHESTRATION_PROTOCOL_VERSION} (HTTP {response.status}); "
+                        "the server version may be incompatible"
                     )
                 response.raise_for_status()
                 payload = await response.json()
@@ -196,8 +222,10 @@ class T3Client:
             raise
         except (ClientError, asyncio.TimeoutError, ValueError) as err:
             raise request_failure("Shell snapshot request", err) from err
-        if not isinstance(payload, dict) or not isinstance(
-            payload.get("threads"), list
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("threads"), list)
+            or not isinstance(payload.get("snapshotSequence"), int)
         ):
             raise T3ClientError("T3 Code returned an invalid shell snapshot")
         return payload
@@ -278,7 +306,7 @@ class T3Client:
                                 if frame.get("_tag") == "Exit" and _request_id_matches(
                                     frame.get("requestId"), request_id
                                 ):
-                                    return _rpc_exit_value(frame, request_id)
+                                    return _rpc_exit_value(frame, request_id, method)
                                 if frame.get("_tag") in {
                                     "Defect",
                                     "ClientProtocolError",

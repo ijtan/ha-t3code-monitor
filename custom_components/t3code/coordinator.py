@@ -12,9 +12,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import DOMAIN
+from .const import BUS_EVENT, DOMAIN, EVENT_TYPES
 from .errors import T3ClientError
-from .metrics import combine_shell_metrics, shell_metrics, thread_events
+from .metrics import combine_shell_metrics, shell_metrics
+from .shell_state import ShellState
 from .t3_client import T3Client
 from .usage_coordinator import T3UsageCoordinator
 
@@ -29,8 +30,7 @@ class _EnvironmentState:
 
     name: str
     client: T3Client
-    threads: dict[str, dict[str, Any]] = field(default_factory=dict)
-    sequence: int = 0
+    shell: ShellState = field(default_factory=ShellState)
     stream_connected: bool = False
     snapshot_available: bool = False
     stream_failure_logged: bool = False
@@ -65,9 +65,7 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
         self.usage = T3UsageCoordinator(hass, clients, name, entry)
         self._runners: list[asyncio.Task[None]] = []
         self._event_listeners: dict[str, list[Callable[[dict[str, Any]], None]]] = {
-            "session_created": [],
-            "approval_required": [],
-            "user_input_required": [],
+            event_type: [] for event_type in EVENT_TYPES
         }
 
     def add_event_listener(
@@ -110,7 +108,7 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
     def environment_metrics(self, environment_id: str) -> dict[str, int]:
         """Return shell counters for one environment, without aggregation."""
         state = self._environments.get(environment_id)
-        return shell_metrics(state.threads) if state is not None else shell_metrics({})
+        return state.shell.metrics() if state is not None else shell_metrics({})
 
     def environment_connected(self, environment_id: str) -> bool:
         """Whether one environment has a working stream or recent snapshot."""
@@ -133,7 +131,7 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
         for environment_id, state in self._environments.items():
             try:
                 snapshot = await state.client.shell_snapshot()
-                self._apply_snapshot(state, snapshot)
+                self._apply_snapshot(environment_id, state, snapshot)
             except asyncio.CancelledError:
                 raise
             except T3ClientError as err:
@@ -209,10 +207,10 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
         while True:
             try:
                 snapshot = await state.client.shell_snapshot()
-                self._apply_snapshot(state, snapshot)
+                self._apply_snapshot(environment_id, state, snapshot)
                 state.snapshot_available = True
                 self._publish()
-                async for items in state.client.subscribe_shell(state.sequence):
+                async for items in state.client.subscribe_shell(state.shell.sequence):
                     if not state.stream_connected:
                         state.stream_connected = True
                         if state.stream_failure_logged:
@@ -264,7 +262,7 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
             await asyncio.sleep(SNAPSHOT_POLL_INTERVAL)
             try:
                 snapshot = await state.client.shell_snapshot()
-                self._apply_snapshot(state, snapshot)
+                self._apply_snapshot(environment_id, state, snapshot)
                 state.snapshot_available = True
                 if state.snapshot_failure_logged:
                     _LOGGER.info(
@@ -305,22 +303,15 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
                 state.snapshot_failure_logged = True
             self._publish()
 
-    @staticmethod
-    def _apply_snapshot(state: _EnvironmentState, snapshot: dict[str, Any]) -> None:
-        threads = snapshot.get("threads")
-        if not isinstance(threads, list):
-            raise T3ClientError("T3 Code returned an invalid shell snapshot")
-        sequence = snapshot.get("snapshotSequence", state.sequence)
-        if not isinstance(sequence, int):
-            raise T3ClientError("T3 Code returned an invalid snapshot sequence")
-        if sequence < state.sequence:
-            return
-        state.threads = {
-            thread["id"]: thread
-            for thread in threads
-            if isinstance(thread, dict) and isinstance(thread.get("id"), str)
-        }
-        state.sequence = sequence
+    def _apply_snapshot(
+        self,
+        environment_id: str,
+        state: _EnvironmentState,
+        snapshot: dict[str, Any],
+    ) -> None:
+        """Apply an HTTP snapshot, announcing only transitions not yet announced."""
+        _, events = state.shell.apply_snapshot(snapshot)
+        self._dispatch(environment_id, state, events)
 
     def _handle_items(
         self,
@@ -329,66 +320,31 @@ class T3CodeCoordinator(DataUpdateCoordinator[dict[str, int]]):
         items: list[dict[str, Any]],
     ) -> None:
         """Apply a pushed chunk and notify on per-thread state transitions."""
-        changed = False
-        for item in items:
-            incoming_thread = item.get("thread")
-            thread_id = (
-                incoming_thread.get("id") if isinstance(incoming_thread, dict) else None
-            )
-            previous_thread = (
-                state.threads.get(thread_id) if isinstance(thread_id, str) else None
-            )
-            item_changed = self._apply_stream_item(state, item)
-            changed = item_changed or changed
-            if (
-                not item_changed
-                or item.get("kind") != "thread-upserted"
-                or not isinstance(thread_id, str)
-            ):
-                continue
-            updated_thread = state.threads[thread_id]
+        changed, events = state.shell.apply_items(items)
+        self._dispatch(environment_id, state, events)
+        if changed:
+            self._publish()
+
+    def _dispatch(
+        self,
+        environment_id: str,
+        state: _EnvironmentState,
+        events: list[tuple[str, dict[str, Any]]],
+    ) -> None:
+        """Send events to the event entity and the Home Assistant event bus."""
+        for event_type, thread_data in events:
             event_data = {
                 "environment_id": environment_id,
                 "environment_name": state.name,
-                "thread_id": thread_id,
-                "thread_title": updated_thread.get("title"),
+                **thread_data,
             }
-            for event_type in thread_events(previous_thread, updated_thread):
-                for listener in tuple(self._event_listeners[event_type]):
-                    listener(event_data)
-        if not changed:
-            return
-        self._publish()
-
-    def _apply_stream_item(
-        self, state: _EnvironmentState, item: dict[str, Any]
-    ) -> bool:
-        kind = item.get("kind")
-        if kind == "snapshot":
-            snapshot = item.get("snapshot")
-            if isinstance(snapshot, dict):
-                self._apply_snapshot(state, snapshot)
-                return True
-            return False
-        if kind == "synchronized":
-            return False
-
-        sequence = item.get("sequence")
-        if isinstance(sequence, int):
-            if sequence <= state.sequence:
-                return False
-            state.sequence = sequence
-        if kind == "thread-removed":
-            state.threads.pop(item.get("threadId"), None)
-        elif kind == "thread-upserted":
-            thread = item.get("thread")
-            if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
-                return False
-            state.threads[thread["id"]] = thread
-        else:
-            return False
-        return True
+            for listener in tuple(self._event_listeners[event_type]):
+                listener(event_data)
+            self.hass.bus.async_fire(
+                BUS_EVENT,
+                {"type": event_type, "entry_id": self.entry_id, **event_data},
+            )
 
     def _publish(self) -> None:
-        counts = [shell_metrics(state.threads) for state in self._environments.values()]
+        counts = [state.shell.metrics() for state in self._environments.values()]
         self.async_set_updated_data(combine_shell_metrics(counts))

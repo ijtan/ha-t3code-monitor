@@ -18,6 +18,17 @@ class T3ClientError(Exception):
     """A safe, actionable T3 connection failure."""
 
 
+class T3PermissionError(T3ClientError):
+    """The read-only session lacks the permission an RPC requires."""
+
+    def __init__(self, method: str, permission: str | None) -> None:
+        self.permission = permission
+        super().__init__(
+            f"T3 Code requires the {permission or 'an additional'} permission "
+            f"for {method}, which the orchestration:read session does not grant"
+        )
+
+
 def request_failure(action: str, err: Exception) -> T3ClientError:
     """Describe HTTP failures without echoing URLs, response bodies, or secrets."""
     if isinstance(err, asyncio.TimeoutError):

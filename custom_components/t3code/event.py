@@ -1,4 +1,4 @@
-"""Push-based T3 Code session and attention events."""
+"""Push-based T3 Code attention and run-completion events."""
 
 from __future__ import annotations
 
@@ -11,13 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import T3CodeCoordinator
-from .const import DOMAIN
-
-EVENT_TYPES = (
-    "session_created",
-    "approval_required",
-    "user_input_required",
-)
+from .const import DOMAIN, EVENT_TYPES
 
 
 async def async_setup_entry(
@@ -30,7 +24,7 @@ async def async_setup_entry(
 
 
 class T3CodeEventEntity(EventEntity):
-    """Expose new sessions and attention requests as event types."""
+    """Expose attention requests and finished runs as event types."""
 
     _attr_event_types: ClassVar[list[str]] = list(EVENT_TYPES)
     _attr_has_entity_name = True
@@ -67,5 +61,6 @@ class T3CodeEventEntity(EventEntity):
     def _handle_event(self, event_type: str) -> Callable[[dict[str, Any]], None]:
         def trigger(event_data: dict[str, Any]) -> None:
             self._trigger_event(event_type, event_data)
+            self.async_write_ha_state()
 
         return trigger
